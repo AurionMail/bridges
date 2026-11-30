@@ -1,0 +1,35 @@
+name: Dev Release Updater
+
+on:
+  push:
+    branches:
+      - dev
+
+permissions:
+  contents: write
+
+jobs:
+  update-dev-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Move dev tag to latest commit
+        run: |
+          git tag -f dev ${{ github.sha }}
+          git push origin refs/tags/dev --force
+
+      - name: Create or update dev prerelease
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: dev
+          name: dev
+          target_commitish: ${{ github.sha }}
+          prerelease: true
+          make_latest: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
