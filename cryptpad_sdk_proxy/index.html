@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="fr">
+<head>
+    <meta charset="utf-8">
+    <title>CryptPad SDK Proxy</title>
+</head>
+<body>
+    <script src="./cryptpad-browser-sdk.umd.js"></script>
+    <script>
+        (() => {
+            'use strict';
+             const WEBMAIL_ORIGIN = 'https://web.DOMAIN_TO_REPLACE';
+
+            const ALLOWED_ORIGINS = new Set([
+                WEBMAIL_ORIGIN,
+            ]);
+
+            let sdk = null;
+            let session = null;
+
+            // Permet de résoudre les promesses de callbacks bidirectionnels (ex: onPending)
+            const pendingCallbacks = new Map();
+
+            /**
+             * Envoie un message vers la fenêtre parente.
+             */
+            const sendMessage = (targetWindow, targetOrigin, payload) => {
+                targetWindow.postMessage({
+                    source: 'cryptpad-sdk-proxy',
+                    ...payload,
+                }, targetOrigin);
+            };
+
+            /**
+             * S'assure qu'une session est active avant d'exécuter une méthode de session.
+             */
+            const requireSession = () => {
+                if (!session) {
+                    throw new Error('No active CryptPad session. Call "connect" or "connectWithSSO" first.');
+                }
+                return session;
+            };
+
+            /**
+             * Routeur des actions exposées par le SDK (hors méthodes admin).
+             */
+            const handlers = {
+                async createClient(payload) {
+                    if (session) {
+                        session.close();
+                        session = null;
+                    }
+                    sdk = window.CryptPadBrowserSDK.createCryptPadSDK(payload);
+                    return { ok: true };
+                },
+
+                async connect(payload) {
+                    if (!sdk) {
+                        throw new Error('SDK not initialized. Call "createClient" first.');
+                    }
+                    if (session) {
+                        session.close();
+                    }
+                    session = await sdk.connect(payload);
+                    return { ok: true };
+                },
+
+                async connectWithSSO(payload) {
+                    if (!sdk) {
+                        throw new Error('SDK not initialized. Call "createClient" first.');
+                    }
+                    if (session) {
+                        session.close();
+                    }
+                    session = await sdk.connectWithSSO(payload);
+                    return { ok: true };
+                },
+
+                async getDriveTree() {
+                    return requireSession().getDriveTree();
+                },
+
+                async createFolder(payload) {
+                    const { path, name } = payload;
+                    return await requireSession().createFolder(path, name);
+                },
+
+                async moveItem(payload) {
+                    const { fromPath, destinationPath } = payload;
+                    await requireSession().moveItem(fromPath, destinationPath);
+                    return { ok: true };
+                },
+
+                async deleteFile(payload) {
+                    const { path } = payload;
+                    await requireSession().deleteFile(path);
+                    return { ok: true };
+                },
+
+                async uploadFile(payload, requestId, source, origin) {
+                    const activeSession = requireSession();
+                    const { file, name, path, handlePending } = payload;
+
+                    const options = {
+                        name,
+                        path,
+                        onProgress(percent) {
+                            sendMessage(source, origin, {
+                                type: 'event',
+                                id: requestId,
+                                event: 'uploadProgress',
+                                data: { percent },
+                            });
+                        },
+                    };
+
+                    // Si le parent souhaite intercepter onPending via postMessage
+                    if (handlePending) {
+                        options.onPending = (pending) => new Promise((resolve) => {
+                            pendingCallbacks.set(requestId, resolve);
+                            sendMessage(source, origin, {
+                                type: 'event',
+                                id: requestId,
+                                event: 'uploadPending',
+                                data: pending,
+                            });
+                        });
+                    }
+
+                    try {
+                        return await activeSession.uploadFile(file, options);
+                    } finally {
+                        pendingCallbacks.delete(requestId);
+                    }
+                },
+
+                async downloadFile(payload) {
+                    const { path } = payload;
+                    // Retourne un objet File (clonable nativement via structuredClone / postMessage)
+                    return await requireSession().downloadFile(path);
+                },
+
+                async close() {
+                    if (session) {
+                        session.close();
+                        session = null;
+                    }
+                    return { ok: true };
+                },
+            };
+
+            /**
+             * Écoute des messages entrants depuis le plugin parent.
+             */
+            window.addEventListener('message', async (event) => {
+                // 1. Vérification stricte de l'origine
+                if (!ALLOWED_ORIGINS.has(event.origin)) {
+                    return;
+                }
+
+                const message = event.data;
+                if (!message || typeof message !== 'object' || message.target !== 'cryptpad-sdk-proxy') {
+                    return;
+                }
+
+                // 2. Gestion des réponses aux événements bidirectionnels (ex: décision onPending)
+                if (message.type === 'pendingResponse' && pendingCallbacks.has(message.id)) {
+                    const resolve = pendingCallbacks.get(message.id);
+                    pendingCallbacks.delete(message.id);
+                    resolve(Boolean(message.cancel));
+                    return;
+                }
+
+                // 3. Gestion des appels de méthodes (RPC)
+                const { id, action, payload = {} } = message;
+                const handler = handlers[action];
+
+                if (!handler) {
+                    sendMessage(event.source, event.origin, {
+                        type: 'response',
+                        id,
+                        ok: false,
+                        error: { message: `Unknown or unsupported action: "${action}"` },
+                    });
+                    return;
+                }
+
+                try {
+                    const result = await handler(payload, id, event.source, event.origin);
+                    sendMessage(event.source, event.origin, {
+                        type: 'response',
+                        id,
+                        ok: true,
+                        result,
+                    });
+                } catch (err) {
+                    sendMessage(event.source, event.origin, {
+                        type: 'response',
+                        id,
+                        ok: false,
+                        error: {
+                            name: err?.name || 'Error',
+                            message: err?.message || String(err),
+                        },
+                    });
+                }
+            });
+
+            // Fermeture propre de la session WebSocket à la destruction de l'iframe
+            window.addEventListener('pagehide', () => {
+                session?.close();
+                session = null;
+            }, { once: true });
+
+            // Signalement optionnel au parent que l'iframe proxy est prête
+            if (window.parent && window.parent !== window) {
+                for (const origin of ALLOWED_ORIGINS) {
+                    try {
+                        window.parent.postMessage({
+                            source: 'cryptpad-sdk-proxy',
+                            type: 'ready',
+                        }, origin);
+                    } catch {
+                        // Ignore si l'origine ne correspond pas au parent actuel
+                    }
+                }
+            }
+        })();
+    </script>
+</body>
+</html>
